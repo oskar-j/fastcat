@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Category names can be written the way Wikipedia writes them.
+  `broader()` and `narrower()` now also accept `Category:Computer_programming`,
+  `Category%3AComputer_programming` and `computer programming`, not only
+  `Computer programming`
+  ([#36](https://github.com/oskar-j/fastcat/issues/36)).
+  - **What is normalised:** underscores and runs of spaces, percent-encoding,
+    a lower-case first letter, and the `Category:` prefix or the language's
+    own (`Kategorie:`), in any case.
+  - **Stored names still win:** a name is looked up as given first, so the
+    few stored in another form, such as German's `Kategorie:Wartung`, still
+    match. It is still one round-trip to Redis, and a single command for a
+    name already in the stored form.
+- `FastCat.exists(name)`, also spelt `name in f`, tells a category with
+  nothing above or below it from no category at all. `FastCat.is_loaded()`
+  says whether the language is loaded.
+- `load()` returns a `LoadResult`, with the `language`, the `engine`, the
+  Redis `db`, whether it `skipped` the load or `downloaded` the dump, and the
+  number of broader `relations` loaded
+  ([#34](https://github.com/oskar-j/fastcat/issues/34)).
+
+### Changed
+
+- **Breaking:** Python 3.11 or newer is required. Python 3.10 reached its end
+  of life on 2026-10-01, and pip and uv keep installing 0.4.0 on it
+  ([#32](https://github.com/oskar-j/fastcat/issues/32)).
+- fastcat logs to the `fastcat` logger instead of printing
+  ([#34](https://github.com/oskar-j/fastcat/issues/34)).
+  - **Quiet by default:** a load of a language that is already loaded no
+    longer prints `Loading aborted (language already exists)`, and a new
+    language no longer prints `Assigning redis id ...`. Set up logging,
+    e.g. `logging.basicConfig(level=logging.INFO)`, to see them.
+  - **Levels:** `INFO` for each step of a load, `WARNING` for retries of the
+    Databus metadata, `DEBUG` for checksums and skipped relations.
+  - **No more line per relation:** `verbose=2` printed two lines for each
+    relation, about 6 million for English. Nothing logs per relation now
+    except a skipped one, which no known dump has.
+- The progress bar is drawn on stderr, and by default (`progress_bar=None`)
+  only on a terminal or in a Jupyter notebook, so it no longer fills log
+  files and pipes. `progress_bar=True` and `False` still decide for you.
+
+### Deprecated
+
+- `load()`'s `verbose` argument. Until it is removed, a true value still
+  prints fastcat's log messages to stdout, `DEBUG` ones too for 2 or more,
+  with a `DeprecationWarning`.
+
+### Fixed
+
+- An unreadable `redis_ids.pickle` raises its error with a note naming the
+  file, instead of printing a message of its own first.
+
 ## [0.4.0] - 2026-10-25
 
 ### Added

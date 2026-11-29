@@ -30,10 +30,13 @@ download cares which was used.
 
 import http.client
 import json
+import logging
 import re
 import time
 from collections import namedtuple
 from urllib import error, parse, request
+
+log = logging.getLogger(__name__)
 
 WIKI_ARCHIVE = 'wiki-archive'
 DATABUS = 'databus'
@@ -152,6 +155,8 @@ def _fetch(req, what, attempts=DATABUS_ATTEMPTS):
             last_error = transient
 
         if attempt < attempts:
+            log.warning('Could not read %s (%r), trying again in %ds', what, last_error,
+                        DATABUS_RETRY_WAIT * attempt)
             time.sleep(DATABUS_RETRY_WAIT * attempt)
 
     raise EngineError(
@@ -317,6 +322,10 @@ def databus_source(wikipedia_mapping, version=None, artifact=DATABUS_ARTIFACT):
 
     if source is not None:
         return source
+
+    if sparql_error is not None:
+        log.warning('The Databus SPARQL endpoint failed (%s), so the release metadata is '
+                    'searched instead', sparql_error)
 
     try:
         parts = databus_parts(version, artifact)

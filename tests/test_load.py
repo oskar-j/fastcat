@@ -150,7 +150,11 @@ def test_progress_bar_does_not_break_loading(client, dump_path, capsys):
     FastCat(db=client).load(language='en', progress_bar=True)
 
     assert client.sets['b:Computer programming'] == {'Software engineering'}
-    assert '100.0%' in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    # Drawn on stderr, and finished once
+    assert captured.err.count('100.0%') == 1
+    assert captured.err.endswith('\n')
 
 
 def test_an_already_loaded_language_is_not_reloaded(client, dump_path):
