@@ -152,21 +152,19 @@ def test_another_language_is_reported_before_another_engine(isolated_store, esto
         FastCat(db=client, language='et').load(progress_bar=False)
 
 
-def test_the_same_language_is_still_skipped(isolated_store, estonian_dump, capsys):
+def test_the_same_language_is_still_skipped(isolated_store, estonian_dump):
     client = FakeRedis(db=1, flags=_loaded(b'et'))
 
-    FastCat(db=client, language='et').load(progress_bar=False)
+    result = FastCat(db=client, language='et').load(progress_bar=False)
 
-    assert 'Loading aborted' in capsys.readouterr().out
+    assert result == interface.LoadResult(language='et', engine='wiki-archive', db=1,
+                                          skipped=True)
     assert client.writes == []
 
 
-def test_data_from_before_the_language_was_recorded_is_left_alone(isolated_store, estonian_dump,
-                                                                   capsys):
+def test_data_from_before_the_language_was_recorded_is_left_alone(isolated_store, estonian_dump):
     # Nothing to compare against, so behave as before: treat it as loaded
     client = FakeRedis(db=1, flags=_loaded(None))
 
-    FastCat(db=client, language='et').load(progress_bar=False)
-
-    assert 'Loading aborted' in capsys.readouterr().out
+    assert FastCat(db=client, language='et').load(progress_bar=False).skipped
     assert client.writes == []

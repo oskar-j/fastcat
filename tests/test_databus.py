@@ -8,6 +8,7 @@ the real Databus.
 
 import gc
 import http.client
+import logging
 import http.server
 import json
 import re
@@ -210,7 +211,7 @@ def test_an_unreachable_databus_is_reported(monkeypatch):
     engines.clear_cache()
 
 
-def test_a_transient_failure_is_retried(monkeypatch):
+def test_a_transient_failure_is_retried(monkeypatch, caplog):
     """One blip should not fail a load -- this bit the suite for real once."""
     from urllib import error as urllib_error
 
@@ -237,8 +238,15 @@ def test_a_transient_failure_is_retried(monkeypatch):
 
     monkeypatch.setattr(engines.request, 'urlopen', flaky)
 
-    assert engines.latest_databus_version() == '2022.12.01'
+    with caplog.at_level(logging.WARNING, logger='fastcat'):
+        assert engines.latest_databus_version() == '2022.12.01'
+
     assert len(calls) == 3
+    # Each retry is logged, not printed (#34)
+    assert [(record.name, record.levelname) for record in caplog.records] == [
+        ('fastcat.engines', 'WARNING')] * 2
+    assert 'trying again in 2s' in caplog.records[0].getMessage()
+    assert 'trying again in 4s' in caplog.records[1].getMessage()
 
     engines.clear_cache()
 
@@ -340,12 +348,14 @@ def test_a_version_that_is_not_one_is_refused(sparql):
         engines.databus_sparql_source('en', '2022.12.01> } #')
 
 
-def test_the_version_document_is_the_fallback_when_sparql_fails(databus):
+def test_the_version_document_is_the_fallback_when_sparql_fails(databus, caplog):
     # The databus fixture keeps the SPARQL endpoint down
-    source = skos_source('en', engine=DATABUS)
+    with caplog.at_level(logging.WARNING, logger='fastcat'):
+        source = skos_source('en', engine=DATABUS)
 
     assert source.sha256 == 'e' * 64
     assert ARTIFACT + '/2022.12.01' in databus
+    assert 'SPARQL endpoint failed' in caplog.text
 
 
 def test_the_version_document_is_the_fallback_when_sparql_finds_nothing(databus, monkeypatch):

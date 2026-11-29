@@ -4,6 +4,7 @@ It is pickled to ``redis_ids.pickle`` in fastcat's data directory (see
 :mod:`fastcat.paths`).
 """
 
+import logging
 import os
 import pickle
 
@@ -11,6 +12,8 @@ import pycountry
 
 import fastcat.lang as lang
 import fastcat.paths as paths
+
+log = logging.getLogger(__name__)
 
 SETTINGS_NAME = 'redis_ids.pickle'
 
@@ -42,8 +45,8 @@ def _read(path):
     except (FileNotFoundError, NotADirectoryError):
         # Usually when file does not exist, i.e. FastCat ran for the first time
         return None
-    except Exception:
-        print('Unknown exception thrown while unpickling {} file'.format(path))
+    except Exception as exc:
+        exc.add_note('fastcat could not read its language -> Redis db mapping, {}.'.format(path))
         raise
 
 
@@ -97,7 +100,7 @@ def save_settings(new_key):
     # Saved first, so a failed write leaves the slot unassigned
     _write(dict(languages, **{new_key: new_value}))
 
-    print('Assigning redis id {} to language {}'.format(new_value, new_key))
+    log.info('Gave Redis db %d to %r, in %s', new_value, new_key, settings_file())
 
     languages[new_key] = new_value
     return new_value
