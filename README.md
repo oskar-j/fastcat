@@ -44,6 +44,7 @@ $ pip install fastcat
 >>> import fastcat
 >>> f = fastcat.FastCat()
 >>> f.load()  # once: downloads ~45 MB from DBpedia and fills Redis, about a minute
+LoadResult(language='en', engine='wiki-archive', db=0, skipped=False, downloaded=True, relations=3080338)
 >>> sorted(f.broader("Computer programming"))
 ['Software development', 'Software engineering']
 ```
@@ -118,6 +119,7 @@ call its `load` method. After that you can use it to do lookups.
 >>> import fastcat
 >>> f = fastcat.FastCat()
 >>> f.load()  # downloads the dump and loads it into Redis (about a minute for English)
+LoadResult(language='en', engine='wiki-archive', db=0, skipped=False, downloaded=True, relations=3080338)
 >>> sorted(f.broader("Computer programming"))
 ['Software development', 'Software engineering']
 >>> len(f.narrower("Computer programming"))
@@ -126,17 +128,30 @@ call its `load` method. After that you can use it to do lookups.
 ['Algorithms', 'Anti-patterns', 'Code refactoring', 'Computer libraries', 'Computer programmers', 'Computer programming books']
 ```
 
+Category names can be written the way Wikipedia writes them, in URLs and
+wikitext included:
+
+```python
+>>> sorted(f.broader("Category:Computer_programming"))
+['Software development', 'Software engineering']
+>>> f.exists("computer programming"), "No such category" in f
+(True, False)
+```
+
 A few things worth knowing:
 
-- Pass category names the way the category page title shows them, **without**
-  the `Category:` prefix and with spaces rather than underscores.
+- fastcat stores a category as its page title shows it: `Computer
+  programming`. Lookups also accept underscores for spaces, a
+  percent-encoded name, a lower-case first letter, and the `Category:`
+  prefix or the language's own (`Kategorie:` for German). Up to `0.4.0` only
+  the page title worked.
 - `broader()` and `narrower()` return a list built from a Redis set, so the
   order is arbitrary. Sort it if you need a stable one.
 - An unknown category, or one with nothing above or below it, gives `[]`
-  rather than an error.
+  rather than an error. `f.exists(name)`, or `name in f`, tells the two
+  apart, and `f.is_loaded()` says whether the language is loaded at all.
 - `load()` only has to run once per language. The data stays in Redis, and
-  later calls print `Loading aborted (language already exists)` and return
-  straight away.
+  later calls return straight away, with `skipped=True` in what they return.
 
 Every answer is itself a category, so walking further is just more lookups.
 For example, everything up to two levels above a category:
@@ -166,6 +181,7 @@ language is loaded into its own Redis database, so they don't mix.
 >>> import fastcat
 >>> f = fastcat.FastCat(language='de')
 >>> f.load()  # the German dump is smaller: about 10 seconds
+LoadResult(language='de', engine='wiki-archive', db=1, skipped=False, downloaded=True, relations=583707)
 >>> sorted(f.broader("Berlin"))
 ['Deutschland nach Bundesland', 'Deutschland nach Gemeinde', 'Europa nach Ort']
 >>> len(f.narrower("Berlin"))
@@ -226,6 +242,7 @@ name:
 >>> import redis
 >>> f = fastcat.FastCat(db=redis.Redis(db=15), language='et')
 >>> f.load()
+LoadResult(language='et', engine='wiki-archive', db=15, skipped=False, downloaded=True, relations=40805)
 >>> f.get_current_language().name
 'Estonian'
 ```
@@ -244,7 +261,8 @@ The `engine` argument selects the download source:
 ```python
 >>> import fastcat
 >>> f = fastcat.FastCat(engine='wiki-archive')  # the default
->>> f.load()
+>>> f.load()  # English, loaded above already
+LoadResult(language='en', engine='wiki-archive', db=0, skipped=True, downloaded=False, relations=None)
 ```
 
 | Engine | Status | What it downloads |
@@ -257,6 +275,7 @@ For up-to-date categories, ask for the Databus:
 ```python
 >>> f = fastcat.FastCat(language='et', engine='databus')
 >>> f.load()
+LoadResult(language='et', engine='databus', db=2, skipped=False, downloaded=True, relations=53098)
 ```
 
 The Databus has no fixed download URLs. fastcat resolves the newest version of
@@ -282,6 +301,7 @@ other on top:
 ```python
 >>> f = fastcat.FastCat(language='et', engine='databus')
 >>> f.load()
+LoadResult(language='et', engine='databus', db=2, skipped=True, downloaded=False, relations=None)
 >>> f.load(engine='wiki-archive')
 RuntimeError: Language 'et' is already loaded in this redis db from the 'databus'
 engine, so loading 'wiki-archive' data would merge two different snapshots.
@@ -293,7 +313,8 @@ To keep both side by side, give the other one a database of its own:
 ```python
 >>> import redis
 >>> archive = fastcat.FastCat(db=redis.Redis(db=15), language='et')
->>> archive.load()
+>>> archive.load()  # loaded above already
+LoadResult(language='et', engine='wiki-archive', db=15, skipped=True, downloaded=False, relations=None)
 >>> sorted(archive.broader("Tallinn"))
 ['Eesti linnad', 'Hansalinnad', 'Harju maakonna omavalitsused']
 >>> sorted(f.broader("Tallinn"))
@@ -335,8 +356,30 @@ downloaded. Before `0.2.4` the same Czech load took 91.5s and English held
 | `language` | the object's language | Which language to load. |
 | `engine` | the object's engine | Download source for this call only. |
 | `batch_size` | `10000` | Redis commands buffered per pipeline flush; the default is a reasonable trade between speed and memory. |
-| `progress_bar` | `True` | Draw a progress bar while loading. |
-| `verbose` | `False` | Print what is happening; `2` and up print every relation. |
+| `progress_bar` | `None` | Draw a progress bar on stderr while loading. `None` draws one on a terminal or in a Jupyter notebook, but not in a log file or a pipe; `True` or `False` decide for you. |
+| `verbose` | `None` | Deprecated: set up logging instead (below). Until it is removed, a true value still prints fastcat's log messages to stdout. |
+
+It returns a `LoadResult`, with the `language`, the `engine`, the Redis `db`,
+whether the load was `skipped` and the dump `downloaded`, and how many
+broader `relations` it loaded.
+
+#### Logging
+
+fastcat logs what it does to the `fastcat` logger rather than printing it, so
+it stays quiet unless your app sets up logging:
+
+```python
+>>> import logging
+>>> logging.basicConfig(level=logging.INFO)
+>>> fastcat.FastCat().load()
+INFO:fastcat.interface:'en' is already loaded in Redis db 0, from the 'wiki-archive' engine
+LoadResult(language='en', engine='wiki-archive', db=0, skipped=True, downloaded=False, relations=None)
+```
+
+At `INFO`, a load reports the download, the load into Redis and how many
+relations it loaded, and a new language reports the db it is given. Retries
+of the Databus metadata are `WARNING`s. `DEBUG` adds the details: checksums,
+and any relation skipped because a category is not in the language.
 
 #### Where fastcat keeps its files
 
@@ -418,7 +461,7 @@ Q&A
 
 #### How well is it tested?
 
-The offline unit tests run on every push and pull request, on Python `3.10`
+The offline unit tests run on every push and pull request, on Python `3.11`
 through `3.14`. The integration tests load a real dump for each of the sixteen
 languages and check a known broader/narrower pair in each
 ([`tests/language_cases.py`](https://github.com/oskar-j/fastcat/blob/master/tests/language_cases.py)).
@@ -440,9 +483,11 @@ download of up to ~45 MB.
 
 #### Which Python versions are supported?
 
-Python `3.10` and above (tested on GitHub Actions against `3.10` through `3.14`).
-Releases up to `0.1.2` supported Python `3.5`+; if you are stuck on an older
-interpreter, pin `fastcat==0.1.2`.
+Python `3.11` and above (tested on GitHub Actions against `3.11` through `3.14`).
+Python `3.10` reached its end of life in October 2026; on it, pip and uv
+install `0.4.0`, the last release that supports it. Releases up to `0.1.2`
+supported Python `3.5`+; if you are stuck on an older interpreter, pin
+`fastcat==0.1.2`.
 
 #### Which languages are supported?
 

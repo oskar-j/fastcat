@@ -3,11 +3,16 @@
 import os
 import re
 import bz2
+import contextlib
 import hashlib
 import http.client
+import logging
+import sys
+import time
 import warnings
-from fastcat.utils import (normalize_language, print_progress_bar, get_wikipedia_mapping,
-                           resolve_language)
+from dataclasses import dataclass
+from fastcat.utils import (normalize_category, normalize_language, print_progress_bar,
+                           get_wikipedia_mapping, resolve_language, wants_progress_bar)
 from urllib import error, request, parse
 import redis
 import fastcat.paths as paths
@@ -15,6 +20,10 @@ import fastcat.store as store
 import fastcat.lang as languages
 import fastcat.engines as engines
 from fastcat.engines import DEFAULT_ENGINE, skos_source, validate_engine
+
+# A child of the 'fastcat' logger, like every fastcat module's. fastcat only
+# logs; whether anything is shown is up to the app (#34).
+log = logging.getLogger(__name__)
 
 
 def skos_file_for(language, engine=DEFAULT_ENGINE):
@@ -80,6 +89,59 @@ DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 class DamagedDumpError(RuntimeError):
     """A cached dump turned out to be incomplete or corrupt while loading."""
 
+
+@dataclass(frozen=True)
+class LoadResult:
+    """What :meth:`FastCat.load` did.
+
+    Attributes:
+        language (str): The language's fastcat id, such as ``'de'``.
+        engine (str): The engine the db's data comes from. For a skipped
+            load, that is the engine it was loaded from earlier.
+        db (int): The Redis db the language is in, or None if the client
+            does not say.
+        skipped (bool): The language was loaded already, so nothing was done.
+        downloaded (bool): The dump was downloaded first, rather than found
+            in the data directory.
+        relations (int): Broader relations loaded, or None if skipped.
+    """
+    language: str
+    engine: str
+    db: int | None
+    skipped: bool
+    downloaded: bool = False
+    relations: int | None = None
+
+
+@contextlib.contextmanager
+def _verbose_output(verbose):
+    """Show the 'fastcat' logger's messages on stdout for ``load(verbose=...)``,
+    which printed them up to 0.4.0: ``INFO`` and up, or ``DEBUG`` and up for
+    2 or more.
+    """
+    if not verbose:
+        yield
+        return
+
+    level = logging.DEBUG if verbose > 1 else logging.INFO
+    logger = logging.getLogger('fastcat')
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setLevel(level)
+    handler.setFormatter(logging.Formatter('%(message)s'))
+    previous = logger.level
+
+    if logger.getEffectiveLevel() > level:
+        logger.setLevel(level)
+
+    logger.addHandler(handler)
+
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous)
+
+
 # Built once: _name() runs twice for every relation in a dump
 _CATEGORY_URI_PREFIXES = {language.id: languages.category_uri_prefix(language)
                           for language in languages.available_languages.values()}
@@ -90,18 +152,16 @@ ntriple_pattern_wide = re.compile(r'^<(.+)> <(.+)> <(.+)> <(.+)> \.\n$')
 
 class FastCatBase(object):
 
-    def _download(self, language, verbose, engine=DEFAULT_ENGINE):
-        if verbose:
-            print("Downloading Wikipedia SKOS file from DBpedia")
-
+    def _download(self, language, engine=DEFAULT_ENGINE):
         normalized_language = normalize_language(language)
         wikipedia_mapping = get_wikipedia_mapping(normalized_language)
 
         source = skos_source(wikipedia_mapping, engine)
         skos_file = skos_file_for(normalized_language, engine)
 
-        if verbose:
-            print('-- downloading {} to {}'.format(source.url, skos_file))
+        log.info('Downloading the %r dump from %s to %s', normalized_language, source.url,
+                 skos_file)
+        started = time.monotonic()
 
         # Only now, so nothing is written until there is something to write
         paths.ensure_data_dir()
@@ -136,8 +196,7 @@ class FastCatBase(object):
                         'expected {}, got {}. The file has been discarded.'.format(
                             normalized_language, source.url, source.sha256, digest))
 
-                if verbose:
-                    print('Checksum verified ({})'.format(digest[:16]))
+                log.debug('Checksum verified (sha256 %s)', digest)
 
             os.replace(partial, skos_file)
 
@@ -161,8 +220,7 @@ class FastCatBase(object):
             # Whatever went wrong, KeyboardInterrupt included
             self._discard(partial)
 
-        if verbose:
-            print("Finished downloading {} file".format(skos_file))
+        log.info('Downloaded %.1f MB in %.1fs', received / 1e6, time.monotonic() - started)
 
     @staticmethod
     def _fetch(url, target):
@@ -355,7 +413,11 @@ class FastCat(FastCatBase):
         return None if language is None else store.language_info(language)
 
     def _db_index(self):
-        return self.db.connection_pool.connection_kwargs.get('db', 0)
+        """The client's db number, or None for a client without a
+        connection pool to tell."""
+        pool = getattr(self.db, 'connection_pool', None)
+
+        return None if pool is None else pool.connection_kwargs.get('db', 0)
 
     def _language_id(self):
         """The fastcat id of this object's language, or None if unknown."""
@@ -396,21 +458,82 @@ class FastCat(FastCatBase):
         return engines.implemented_engines
 
     def broader(self, cat):
-        """Pass in a Wikipedia category and get back a list of broader Wikipedia categories."""
-        return [s.decode('utf-8') for s in self.db.smembers("b:%s" % cat)]
+        """The categories directly above ``cat``, in no particular order.
+
+        ``cat`` may be written as Wikipedia writes it: ``Computer
+        programming``, ``Category:Computer_programming``,
+        ``computer programming`` (see :meth:`exists`).
+
+        Returns:
+            list: Category names, or ``[]`` if ``cat`` has none or is not a
+            known category; :meth:`exists` tells those apart.
+        """
+        return self._members('b:', cat)
 
     def narrower(self, cat):
-        """Pass in a Wikipedia category and get back a list of narrower Wikipedia categories."""
-        return [s.decode('utf-8') for s in self.db.smembers("n:%s" % cat)]
+        """The categories directly below ``cat``, in no particular order.
 
-    def _is_loaded(self, language, verbose=False):
-        # TODO: process depending on language
-        if self.db.get("loaded-skos"):
-            if verbose:
-                print('Wikipedia SKOS for {} language is already loaded to Redis!'.format(language))
-            return True
+        ``cat`` may be written as Wikipedia writes it, as for :meth:`broader`.
+
+        Returns:
+            list: Category names, or ``[]`` if ``cat`` has none or is not a
+            known category; :meth:`exists` tells those apart.
+        """
+        return self._members('n:', cat)
+
+    def exists(self, cat):
+        """Whether ``cat`` is a category in this object's db.
+
+        That is any category above or below another one in the dump. Names
+        are looked up as given first. If that is not a known category, they
+        are looked up as fastcat stores them (:func:`fastcat.utils.normalize_category`):
+        percent-decoded, with spaces for underscores, without the
+        ``Category:`` prefix or the language's own, and with a capital first
+        letter. The few stored names that look otherwise, such as German's
+        ``Kategorie:Wartung``, still match as given.
+
+        ``cat in f`` does the same. Both are False for every name while
+        nothing is loaded (see :meth:`is_loaded`).
+        """
+        key = self._normalize(cat)
+        keys = ['b:' + cat, 'n:' + cat]
+
+        if key != cat:
+            keys += ['b:' + key, 'n:' + key]
+
+        return self.db.exists(*keys) > 0
+
+    def __contains__(self, cat):
+        return self.exists(cat)
+
+    def is_loaded(self):
+        """Whether this object's db holds a loaded language."""
+        return bool(self.db.get('loaded-skos'))
+
+    def _normalize(self, cat):
+        return normalize_category(cat, self._language_id())
+
+    def _members(self, kind, cat):
+        """The members of ``cat``'s ``b:`` or ``n:`` set, in one round-trip.
+
+        A name given as fastcat stores it is a single SMEMBERS, as before.
+        Otherwise the name as given and its normalised form are both looked
+        up, and the one given wins if it is a known category.
+        """
+        key = self._normalize(cat)
+
+        if key == cat:
+            found = self.db.smembers(kind + cat)
         else:
-            return False
+            pipe = self.db.pipeline(transaction=False)
+            pipe.smembers(kind + cat)
+            pipe.exists('b:' + cat, 'n:' + cat)
+            pipe.smembers(kind + key)
+            as_given, known, normalized = pipe.execute()
+            found = as_given if known else normalized
+
+        return [member.decode('utf-8') if isinstance(member, bytes) else member
+                for member in found]
 
     def _loaded_engine(self):
         """Which engine's data populates this redis db, or None if it is empty.
@@ -444,20 +567,33 @@ class FastCat(FastCatBase):
 
         return recorded.decode('utf-8') if isinstance(recorded, bytes) else recorded
 
-    def load(self, language=None, verbose=False, progress_bar=True, engine=None,
+    def load(self, language=None, verbose=None, progress_bar=None, engine=None,
              batch_size=DEFAULT_BATCH_SIZE):
         """Fill Redis with Wikipedia SKOS data.
+
+        fastcat logs what it does to the ``fastcat`` logger rather than
+        printing it, so nothing shows unless your app sets up logging, e.g.
+        ``logging.basicConfig(level=logging.INFO)``.
 
         Args:
             language (:obj:`str`, optional): Language to load. Defaults to the
                 language this object is connected to.
-            verbose (:obj:`bool` or :obj:`int`, optional): Higher values print more.
-            progress_bar (:obj:`bool`, optional): Draw a progress bar while loading.
+            verbose (:obj:`bool` or :obj:`int`, optional): Deprecated, in
+                favour of the ``fastcat`` logger. For now, any true value
+                still prints its messages to stdout: ``INFO`` ones, and
+                ``DEBUG`` ones too for 2 or more.
+            progress_bar (:obj:`bool`, optional): Draw a progress bar on
+                stderr while loading. By default, only when stderr is a
+                terminal or a Jupyter notebook.
             engine (:obj:`str`, optional): Override the object's download engine
                 for this call. See :mod:`fastcat.engines`.
             batch_size (:obj:`int`, optional): How many Redis commands to buffer
                 before flushing the pipeline. Lower it to cap memory, raise it
                 for a little more speed.
+
+        Returns:
+            LoadResult: What was done. ``skipped`` is True if the language
+            was loaded already.
 
         Raises:
             ValueError: ``batch_size`` is smaller than 1, or the language is
@@ -471,6 +607,17 @@ class FastCat(FastCatBase):
                 between the language's categories; the db is then not
                 marked loaded.
         """
+        if verbose is not None:
+            warnings.warn(
+                "load()'s verbose argument is deprecated and will be removed in a future "
+                "release. fastcat logs to the 'fastcat' logger instead; "
+                "logging.basicConfig(level=logging.INFO) shows its messages.",
+                DeprecationWarning, stacklevel=2)
+
+        with _verbose_output(verbose):
+            return self._load(language, progress_bar, engine, batch_size)
+
+    def _load(self, language, progress_bar, engine, batch_size):
         if batch_size < 1:
             raise ValueError(
                 'batch_size must be at least 1, got {!r}'.format(batch_size))
@@ -494,6 +641,7 @@ class FastCat(FastCatBase):
             engine = self.engine
         validate_engine(engine)
 
+        db = self._db_index()
         loaded_engine = self._loaded_engine()
 
         if loaded_engine is not None:
@@ -519,30 +667,21 @@ class FastCat(FastCatBase):
                     'FastCat.db.flushdb()) or point this language at another '
                     'db.'.format(language, loaded_engine, engine))
 
-            if verbose:
-                self._is_loaded(language, verbose)
-
-            print('Loading aborted (language already exists)')
-            return
+            log.info('%r is already loaded in Redis db %s, from the %r engine', language, db,
+                     loaded_engine)
+            return LoadResult(language=language, engine=loaded_engine, db=db, skipped=True)
 
         skos_file = skos_file_for(language, engine)
+        downloaded = not os.path.isfile(skos_file)
 
-        if not os.path.isfile(skos_file):
-            if verbose:
-                print('Downloading SKOS .gzip file for langauge: {}'.format(language))
-            self._download(language, verbose, engine)
+        if downloaded:
+            self._download(language, engine)
 
-        if verbose:
-            print("Loading {} file".format(skos_file))
-
-        if verbose:
-            print('Unpacking DBpedia .GZ file... this may take some time.')
-
-        if verbose:
-            print('Starting process of adding DBpedia data to Redis instance')
+        log.info('Loading %s into Redis db %s', skos_file, db)
+        started = time.monotonic()
 
         try:
-            self._insert(skos_file, language, verbose, progress_bar, batch_size)
+            relations = self._insert(skos_file, language, progress_bar, batch_size)
         except DamagedDumpError:
             # Only now that the file is closed (Windows cannot delete an open
             # file), so the next load() downloads the dump afresh
@@ -555,8 +694,16 @@ class FastCat(FastCatBase):
         self.db.set("loaded-engine", engine)
         self.db.set("loaded-language", language)
 
-    def _insert(self, skos_file, language, verbose, progress_bar, batch_size):
+        log.info('Loaded %d broader relations between %r categories in %.1fs', relations,
+                 language, time.monotonic() - started)
+        return LoadResult(language=language, engine=engine, db=db, skipped=False,
+                          downloaded=downloaded, relations=relations)
+
+    def _insert(self, skos_file, language, progress_bar, batch_size):
         """Stream a dump's broader relations into Redis as b:/n: pairs.
+
+        Returns:
+            int: The relations loaded.
 
         Raises:
             DamagedDumpError: The dump turned out to be truncated or corrupt.
@@ -576,13 +723,14 @@ class FastCat(FastCatBase):
         # which is what the previous implementation did.
         # The fallback keeps an empty file from dividing by zero
         total_bytes = os.path.getsize(skos_file) or 1
+        draw = wants_progress_bar(progress_bar)
         last_tick = -1
 
         with open(skos_file, 'rb') as raw, bz2.BZ2File(raw) as uncompressed:
 
             for line in self._lines(uncompressed, skos_file):
 
-                if progress_bar:
+                if draw:
                     # Redrawing on every line puts terminal I/O on the hot
                     # path, so only redraw when the bar would actually change.
                     consumed = min(raw.tell(), total_bytes)
@@ -600,12 +748,10 @@ class FastCat(FastCatBase):
 
                 # Archived dumps are plain n-triples for every language, but the
                 # quad (.tql) flavour of the same data is still out there, so both
-                # shapes are accepted.
+                # shapes are accepted. Labels (literals) match neither.
                 m = ntriple_pattern.match(text) or ntriple_pattern_wide.match(text)
 
                 if not m:
-                    if verbose > 2:
-                        print('ntripple pattern failed to match')
                     continue
 
                 groups = m.groups()
@@ -618,8 +764,6 @@ class FastCat(FastCatBase):
                     raise ValueError
 
                 if p != "http://www.w3.org/2004/02/skos/core#broader":
-                    if verbose > 2:
-                        print('p group is not "broader" - {}'.format(p))
                     continue
 
                 relations += 1
@@ -629,36 +773,25 @@ class FastCat(FastCatBase):
                 if narrower is None or broader is None:
                     # Not one of this language's categories. No dump fastcat
                     # knows has any, but a few must not stop a load.
-                    if verbose > 2:
-                        print('Not a {!r} category: {}'.format(
-                            language, s if narrower is None else o))
+                    log.debug('Skipped a relation with a category that is not %r: %s', language,
+                              s if narrower is None else o)
                     continue
 
                 inserted += 1
-
-                try:
-
-                    if verbose > 1:
-                        print('Narrower: {}, broader: {}'.format(narrower, broader))
-
-                    pipe.sadd("b:%s" % narrower, broader)
-                    pipe.sadd("n:%s" % broader, narrower)
-                    pending += 2
-
-                except UnicodeEncodeError as uee:
-
-                    print('Narrower: {}, broader: {}'.format(narrower.encode("utf-8"), broader.encode("utf-8")))
-                    raise uee
+                pipe.sadd("b:%s" % narrower, broader)
+                pipe.sadd("n:%s" % broader, narrower)
+                pending += 2
 
                 if pending >= batch_size:
                     pipe.execute()
                     pending = 0
 
-                if verbose > 1:
-                    print("Added %s -> %s" % (broader, narrower))
-
         if pending:
             pipe.execute()
+
+        if inserted < relations:
+            log.info('Skipped %d of %d broader relations, with categories that are not %r',
+                     relations - inserted, relations, language)
 
         if relations and not inserted:
             # Every category had another prefix, so this is most likely the
@@ -668,9 +801,12 @@ class FastCat(FastCatBase):
                 '(URIs starting {}), so nothing was loaded.'.format(
                     relations, skos_file, language, _CATEGORY_URI_PREFIXES[language]))
 
-        if progress_bar:
+        if draw and last_tick != 1000:
+            # The loop ends the bar itself once the whole file is read
             print_progress_bar(total_bytes, total_bytes, prefix='Progress:',
                                suffix='Complete', length=50)
+
+        return inserted
 
     @staticmethod
     def _lines(uncompressed, skos_file):

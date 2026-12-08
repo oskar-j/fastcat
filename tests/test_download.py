@@ -121,12 +121,19 @@ def _load(client=None):
 
 
 def test_a_whole_download_is_cached_and_loaded(server, tmp_path):
-    client = _load()
+    client = FakeRedis()
+    result = FastCat(db=client, language='et').load(progress_bar=False)
 
     assert client.sets['b:Linn 0'] == {'Eesti linnad'}
     assert client.flags['loaded-skos'] == '1'
     # and no temporary file is left next to it
     assert os.listdir(tmp_path) == [CACHED_NAME]
+    assert result.downloaded
+
+    # The second time, the cached dump is used
+    again = FakeRedis()
+    assert FastCat(db=again, language='et').load(progress_bar=False).downloaded is False
+    assert again.sets == client.sets
 
 
 def test_a_download_cut_short_leaves_nothing_cached(server, tmp_path):
