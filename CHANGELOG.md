@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 
 - Walks through the category graph
@@ -511,7 +513,8 @@ No library code changed in this release; it is packaging and CI only.
   port to Python 3, support for more than one language (English, German,
   Japanese, Polish, Portuguese), and publication to PyPI.
 
-[Unreleased]: https://github.com/oskar-j/fastcat/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/oskar-j/fastcat/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/oskar-j/fastcat/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/oskar-j/fastcat/compare/v0.3.6...v0.4.0
 [0.3.6]: https://github.com/oskar-j/fastcat/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/oskar-j/fastcat/compare/v0.3.4...v0.3.5
