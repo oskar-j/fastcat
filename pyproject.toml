@@ -31,6 +31,10 @@ dependencies = [
     "pycountry>=24.6.1,<27.0.0",
 ]
 
+# The `fastcat` command; `python -m fastcat` runs the same
+[project.scripts]
+fastcat = "fastcat.cli:main"
+
 [project.optional-dependencies]
 # For pip: `pip install -e '.[dev]'`
 dev = [
