@@ -4,13 +4,16 @@ import os
 import re
 import bz2
 import contextlib
+import csv
 import hashlib
 import http.client
 import logging
+import operator
 import sys
 import time
 import warnings
 from dataclasses import dataclass
+from xml.sax.saxutils import escape
 from fastcat.utils import (normalize_category, normalize_language, print_progress_bar,
                            get_wikipedia_mapping, resolve_language, wants_progress_bar)
 from urllib import error, request, parse
@@ -85,6 +88,17 @@ DOWNLOAD_TIMEOUT = 60
 
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
+#: Categories whose links one pipeline fetches while walking the category
+#: graph (:meth:`FastCat.ancestors` and the like). A level of the walk is one
+#: round-trip to Redis unless it is wider than this.
+WALK_BATCH_SIZE = 10000
+
+#: The file formats :meth:`FastCat.export` writes.
+EXPORT_FORMATS = ('csv', 'graphml')
+
+#: The ways :meth:`FastCat.export` walks, and the links each follows.
+_DIRECTIONS = {'narrower': 'n:', 'broader': 'b:'}
+
 
 class DamagedDumpError(RuntimeError):
     """A cached dump turned out to be incomplete or corrupt while loading."""
@@ -111,6 +125,118 @@ class LoadResult:
     skipped: bool
     downloaded: bool = False
     relations: int | None = None
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    """What :meth:`FastCat.export` wrote.
+
+    Attributes:
+        file (str): The path written to, or None for a file object.
+        format (str): ``'csv'`` or ``'graphml'``.
+        categories (int): Categories in the export, the one it starts from
+            included.
+        relations (int): Broader relations written, as (narrower, broader)
+            pairs.
+    """
+    file: str | None
+    format: str
+    categories: int
+    relations: int
+
+
+def _text(value):
+    """A string from Redis, which answers in bytes unless the client was
+    made with ``decode_responses=True``."""
+    return value.decode('utf-8') if isinstance(value, bytes) else value
+
+
+def _check_depth(depth):
+    """``depth`` as an int, or None for no limit.
+
+    Raises:
+        TypeError: ``depth`` is not a whole number.
+        ValueError: ``depth`` is negative.
+    """
+    if depth is None:
+        return None
+
+    depth = operator.index(depth)
+
+    if depth < 0:
+        raise ValueError(
+            'depth must be 0 or more, or None for no limit; got {}'.format(depth))
+
+    return depth
+
+
+class _CsvWriter:
+    """Writes an export as CSV: a ``narrower,broader`` header, then a row per
+    relation."""
+
+    def __init__(self, handle):
+        self._rows = csv.writer(handle, lineterminator='\n')
+        self._rows.writerow(['narrower', 'broader'])
+
+    def nodes(self, names, distance):
+        # An edge list has no room for them
+        pass
+
+    def edges(self, pairs):
+        self._rows.writerows(pairs)
+
+    def close(self):
+        pass
+
+
+_GRAPHML_HEAD = '''\
+<?xml version="1.0" encoding="UTF-8"?>
+<graphml xmlns="http://graphml.graphdrawing.org/xmlns"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://graphml.graphdrawing.org/xmlns
+           http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd">
+  <key id="label" for="node" attr.name="label" attr.type="string"/>
+  <key id="distance" for="node" attr.name="distance" attr.type="int"/>
+  <graph id="categories" edgedefault="directed">
+'''
+
+_GRAPHML_TAIL = '''\
+  </graph>
+</graphml>
+'''
+
+
+class _GraphMLWriter:
+    """Writes an export as GraphML, a directed graph with an edge from each
+    narrower category to its broader one.
+
+    Nodes are ``n0``, ``n1``, ... since GraphML ids cannot hold spaces. The
+    category name is the node's ``label``, and ``distance`` is how many
+    levels it is from the category the export starts from. Each node is
+    written before the first edge that needs it, so the file streams out as
+    the walk goes.
+    """
+
+    def __init__(self, handle):
+        self._handle = handle
+        self._ids = {}
+        handle.write(_GRAPHML_HEAD)
+
+    def nodes(self, names, distance):
+        for name in names:
+            node = 'n{}'.format(len(self._ids))
+            self._ids[name] = node
+            self._handle.write(
+                '    <node id="{}"><data key="label">{}</data>'
+                '<data key="distance">{}</data></node>\n'.format(node, escape(name), distance))
+
+    def edges(self, pairs):
+        ids = self._ids
+        self._handle.writelines('    <edge source="{}" target="{}"/>\n'.format(
+            ids[narrower], ids[broader]) for narrower, broader in pairs)
+
+    def close(self):
+        self._handle.write(_GRAPHML_TAIL)
 
 
 @contextlib.contextmanager
@@ -532,8 +658,284 @@ class FastCat(FastCatBase):
             as_given, known, normalized = pipe.execute()
             found = as_given if known else normalized
 
-        return [member.decode('utf-8') if isinstance(member, bytes) else member
-                for member in found]
+        return [_text(member) for member in found]
+
+    def ancestors(self, cat, depth=None):
+        """Every category above ``cat``, with how many levels up it is.
+
+        The walk goes breadth-first along broader links, so each category
+        is reached by its shortest route, and cycles in Wikipedia's category
+        graph end it rather than trap it. It takes one round-trip to Redis
+        per level (see :data:`WALK_BATCH_SIZE`).
+
+        Args:
+            cat (str): A category, written as for :meth:`broader`.
+            depth (:obj:`int`, optional): How many levels to go up. None,
+                the default, goes as far as the graph does. In English that
+                is about 10,000 categories over some 50 levels.
+
+        Returns:
+            dict: ``{category: distance}``, 1 for the categories directly
+            above ``cat``, nearest first and alphabetical within a distance.
+            ``cat`` itself is left out, even where a cycle leads back to it.
+            Empty if ``cat`` has nothing above it or is not a known category.
+
+        Raises:
+            ValueError: ``depth`` is negative.
+        """
+        return self._distances(cat, 'b:', depth)
+
+    def descendants(self, cat, depth=None):
+        """Every category below ``cat``, with how many levels down it is.
+
+        As :meth:`ancestors`, along narrower links. Mind the depth: the
+        graph's cycles connect nearly everything, so without a limit the
+        walk down from most English categories reaches over a million.
+
+        Returns:
+            dict: ``{category: distance}``, nearest first and alphabetical
+            within a distance, without ``cat`` itself.
+        """
+        return self._distances(cat, 'n:', depth)
+
+    def path(self, start, end):
+        """The shortest chain of broader links from ``start`` up to ``end``.
+
+        The search goes up from ``start`` and down from ``end`` at the same
+        time, a level at a time, and stops where the two meet, so it only
+        reaches a fraction of the graph. For the way down, swap the two.
+
+        Args:
+            start (str): The category to start from, written as for
+                :meth:`broader`.
+            end (str): The category to reach.
+
+        Returns:
+            list: ``[start, ..., end]``, in which each category is a broader
+            category of the one before it, and ``[start]`` if the two are
+            the same category. None if no chain of broader categories leads
+            from ``start`` to ``end``, or either is not a known category.
+            Of several shortest chains, the same one every time.
+        """
+        start, end = self._stored_name(start), self._stored_name(end)
+
+        if start == end:
+            return [start] if self._known(start) else None
+
+        # Each side maps a category to the one it was reached from
+        up, down = {start: None}, {end: None}
+        up_frontier, down_frontier = [start], [end]
+
+        while up_frontier and down_frontier:
+            # The narrower side, as it costs less to take a level further
+            if len(up_frontier) <= len(down_frontier):
+                up_frontier, meeting = self._step(up_frontier, 'b:', up, down)
+            else:
+                down_frontier, meeting = self._step(down_frontier, 'n:', down, up)
+
+            if meeting is not None:
+                return self._chain(meeting, up, down)
+
+        return None
+
+    def export(self, cat, file, depth=None, format=None, direction='narrower'):
+        """Write the categories below ``cat``, or above it, to a CSV or
+        GraphML file.
+
+        It walks as :meth:`descendants` does (or :meth:`ancestors`, for
+        ``direction='broader'``) and writes each link it follows as a
+        (narrower, broader) pair: every link from a category it reaches to
+        one below it (or above it), except from those ``depth`` levels away,
+        where it stops. The file is written as the walk goes, and a path
+        only takes its name once the export is complete.
+
+        Args:
+            cat (str): The category to start from, written as for
+                :meth:`broader`.
+            file: A path, or a text file open for writing.
+            depth (:obj:`int`, optional): How many levels to go. None, the
+                default, goes as far as the graph does (see
+                :meth:`descendants`).
+            format (:obj:`str`, optional): ``'csv'``, an edge list with a
+                ``narrower,broader`` header, or ``'graphml'``, a directed
+                graph whose nodes carry the category name as ``label`` and
+                its ``distance`` from ``cat``. By default, ``'graphml'`` for
+                a path ending in ``.graphml`` and ``'csv'`` otherwise.
+            direction (:obj:`str`, optional): ``'narrower'`` for the
+                categories below ``cat`` (the default), ``'broader'`` for
+                those above it.
+
+        Returns:
+            ExportResult: The file, its format, and how many categories and
+            relations were written.
+
+        Raises:
+            ValueError: ``cat`` is not a known category, or ``depth``,
+                ``format`` or ``direction`` is not one fastcat knows. Nothing
+                is written then.
+        """
+        depth = _check_depth(depth)
+
+        if direction not in _DIRECTIONS:
+            raise ValueError('direction must be one of {}, got {!r}'.format(
+                ', '.join(map(repr, _DIRECTIONS)), direction))
+
+        path = None if hasattr(file, 'write') else os.fsdecode(file)
+
+        if format is None:
+            format = 'graphml' if path is not None and path.lower().endswith('.graphml') else 'csv'
+
+        if format not in EXPORT_FORMATS:
+            raise ValueError('format must be one of {}, got {!r}'.format(
+                ', '.join(map(repr, EXPORT_FORMATS)), format))
+
+        start = self._stored_name(cat)
+
+        if not self._known(start):
+            raise ValueError(
+                '{!r} is not a category in Redis db {}, so there is nothing to export{}.'.format(
+                    cat, self._db_index(),
+                    '' if self.is_loaded() else ', and no language is loaded there'))
+
+        if path is None:
+            return self._export(start, file, None, depth, format, direction)
+
+        partial = paths.partial_name(path)
+
+        try:
+            with open(partial, 'x', encoding='utf-8', newline='') as handle:
+                result = self._export(start, handle, path, depth, format, direction)
+
+            os.replace(partial, path)
+
+        finally:
+            paths.discard(partial)
+
+        return result
+
+    def _export(self, start, handle, path, depth, format, direction):
+        kind = _DIRECTIONS[direction]
+        writer = (_GraphMLWriter if format == 'graphml' else _CsvWriter)(handle)
+        writer.nodes([start], 0)
+        categories, relations = 1, 0
+
+        for distance, links, found in self._walk(start, kind, depth):
+            writer.nodes(found, distance)
+            pairs = [(member, category) if kind == 'n:' else (category, member)
+                     for category, members in links for member in members]
+            writer.edges(pairs)
+            categories += len(found)
+            relations += len(pairs)
+
+        writer.close()
+        log.info('Wrote %d relations between %d categories to %s, as %s', relations, categories,
+                 path or getattr(handle, 'name', 'a file object'), format)
+        return ExportResult(file=path, format=format, categories=categories, relations=relations)
+
+    def _distances(self, cat, kind, depth):
+        distances = {}
+
+        for distance, _, found in self._walk(self._stored_name(cat), kind, _check_depth(depth)):
+            distances.update(dict.fromkeys(found, distance))
+
+        return distances
+
+    def _walk(self, start, kind, depth):
+        """Walk from ``start`` along ``kind`` links (``'b:'`` up, ``'n:'``
+        down), breadth-first, up to ``depth`` levels.
+
+        ``start`` must be a name as stored: every name Redis returns is
+        one, so only the first needs normalising.
+
+        Yields:
+            tuple: For each level, its ``distance`` from ``start``, the
+            ``links`` followed to get there (each category of the level
+            before, with all of its members), and the categories ``found``
+            at this distance, which no shorter route reaches. Sorted, so a
+            walk comes out the same every time.
+        """
+        seen = {start}
+        frontier = [start]
+        distance = 0
+
+        while frontier and (depth is None or distance < depth):
+            distance += 1
+            links = list(zip(frontier, self._members_of(frontier, kind)))
+            found = sorted({member for _, members in links for member in members} - seen)
+            seen.update(found)
+            yield distance, links, found
+            frontier = found
+
+    def _step(self, frontier, kind, came_from, other):
+        """Take one side of :meth:`path`'s search a level further.
+
+        Returns:
+            tuple: The categories reached for the first time, and the first
+            of them the other side has reached too, or None. Any such
+            category is on a shortest chain: up to this level no category
+            was reached from both sides, so every chain is at least as long
+            as the one through it.
+        """
+        found = []
+
+        for category, members in zip(frontier, self._members_of(frontier, kind)):
+            for member in members:
+                if member not in came_from:
+                    came_from[member] = category
+                    found.append(member)
+
+                    if member in other:
+                        return found, member
+
+        return found, None
+
+    @staticmethod
+    def _chain(meeting, up, down):
+        """:meth:`path`'s answer, from where its two sides met."""
+        chain = []
+        category = meeting
+
+        while category is not None:
+            chain.append(category)
+            category = up[category]
+
+        chain.reverse()
+        category = down[meeting]
+
+        while category is not None:
+            chain.append(category)
+            category = down[category]
+
+        return chain
+
+    def _members_of(self, categories, kind):
+        """The ``kind`` members of each of ``categories``, sorted, in one
+        pipelined round-trip per :data:`WALK_BATCH_SIZE` of them."""
+        members = []
+
+        for first in range(0, len(categories), WALK_BATCH_SIZE):
+            pipe = self.db.pipeline(transaction=False)
+
+            for category in categories[first:first + WALK_BATCH_SIZE]:
+                pipe.smembers(kind + category)
+
+            members += [sorted(map(_text, found)) for found in pipe.execute()]
+
+        return members
+
+    def _stored_name(self, cat):
+        """The name ``cat`` is stored under: as given if that is a known
+        category, normalised otherwise, as for :meth:`broader`."""
+        key = self._normalize(cat)
+
+        if key == cat or self._known(cat):
+            return cat
+
+        return key
+
+    def _known(self, cat):
+        """Whether ``cat``, as stored, is a category in this db."""
+        return self.db.exists('b:' + cat, 'n:' + cat) > 0
 
     def _loaded_engine(self):
         """Which engine's data populates this redis db, or None if it is empty.

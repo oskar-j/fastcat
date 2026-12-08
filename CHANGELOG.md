@@ -7,8 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 
+- Walks through the category graph
+  ([#37](https://github.com/oskar-j/fastcat/issues/37)).
+  - **`ancestors(name, depth=None)` and `descendants(name, depth=None)`**
+    return every category above or below one, as `{category: distance}`,
+    nearest first. They go breadth-first, so a cycle ends a walk, and ask
+    Redis for a whole level in one round-trip rather than one category at a
+    time.
+  - **`path(start, end)`** is the shortest chain of broader categories from
+    `start` up to `end`, or `None` if there is none. It searches from both
+    ends at once, so it only reaches a fraction of the graph.
+  - **`export(name, file, depth=None, format=None, direction='narrower')`**
+    writes the categories below one, or above it, to a CSV edge list or a
+    GraphML file, and returns an `ExportResult`. GraphML is written with the
+    standard library, so there is no new dependency.
+  - **Names** are taken as Wikipedia writes them, as for `broader()`.
+- A `fastcat` command, also run as `python -m fastcat`
+  ([#38](https://github.com/oskar-j/fastcat/issues/38)): `load`, `broader`,
+  `narrower`, `ancestors`, `descendants`, `path`, `export`, `languages` and
+  `status`.
+  - **Output** is one item per line on stdout. Messages and the progress bar
+    go to stderr.
+  - **`status`** shows what each Redis db holds, and which language fastcat's
+    mapping gives it, without reading the mapping file by hand.
+  - **Exit status** is 1, with a message saying why, when there is nothing
+    to show: an unknown category, no chain between two, a language that is
+    not loaded.
 - Category names can be written the way Wikipedia writes them.
   `broader()` and `narrower()` now also accept `Category:Computer_programming`,
   `Category%3AComputer_programming` and `computer programming`, not only
@@ -485,7 +513,8 @@ No library code changed in this release; it is packaging and CI only.
   port to Python 3, support for more than one language (English, German,
   Japanese, Polish, Portuguese), and publication to PyPI.
 
-[Unreleased]: https://github.com/oskar-j/fastcat/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/oskar-j/fastcat/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/oskar-j/fastcat/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/oskar-j/fastcat/compare/v0.3.6...v0.4.0
 [0.3.6]: https://github.com/oskar-j/fastcat/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/oskar-j/fastcat/compare/v0.3.4...v0.3.5

@@ -61,3 +61,30 @@ def test_names_as_wikipedia_writes_them(loaded_fastcat, case):
         _as_wikipedia_writes_it(case, case.narrower_of))
     assert client.exists(_as_wikipedia_writes_it(case, case.broader_of))
     assert 'Category:No such category in fastcat' not in client
+
+
+@pytest.mark.parametrize('case', LANGUAGE_CASES, ids=_case_id)
+def test_walks(loaded_fastcat, case):
+    # #37: one level is what broader() and narrower() give
+    client = loaded_fastcat(case.language)
+
+    assert client.ancestors(case.broader_of, depth=1).get(case.expected_broader) == 1
+    assert client.descendants(case.narrower_of, depth=1).get(case.expected_narrower) == 1
+    assert client.path(case.broader_of, case.expected_broader) == [case.broader_of,
+                                                                    case.expected_broader]
+    assert client.path(case.expected_narrower, case.narrower_of) == [case.expected_narrower,
+                                                                      case.narrower_of]
+
+
+@pytest.mark.parametrize('case', LANGUAGE_CASES, ids=_case_id)
+def test_command_line(loaded_fastcat, case, capsys):
+    # #38, on the db fastcat's mapping gives the language
+    from fastcat.cli import main
+
+    loaded_fastcat(case.language)
+
+    assert main(['broader', case.broader_of, '--lang', case.language]) == 0
+    assert case.expected_broader in capsys.readouterr().out.splitlines()
+    assert main(['narrower', _as_wikipedia_writes_it(case, case.narrower_of),
+                 '--lang', case.language]) == 0
+    assert case.expected_narrower in capsys.readouterr().out.splitlines()

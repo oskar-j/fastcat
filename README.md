@@ -49,6 +49,15 @@ LoadResult(language='en', engine='wiki-archive', db=0, skipped=False, downloaded
 ['Software development', 'Software engineering']
 ```
 
+Or from the shell:
+
+```
+$ fastcat load en        # the same download and load, if you haven't yet
+$ fastcat broader "Computer programming"
+Software development
+Software engineering
+```
+
 Install
 -------
 
@@ -153,24 +162,56 @@ A few things worth knowing:
 - `load()` only has to run once per language. The data stays in Redis, and
   later calls return straight away, with `skipped=True` in what they return.
 
-Every answer is itself a category, so walking further is just more lookups.
-For example, everything up to two levels above a category:
+#### Walking the graph
+
+Every answer is itself a category, so you can keep going. `ancestors()` and
+`descendants()` do that for you. They say how many levels away each category
+is, nearest first:
 
 ```python
->>> def ancestors(f, category, depth=2):
-...     found, frontier = set(), {category}
-...     for _ in range(depth):
-...         frontier = {b for c in frontier for b in f.broader(c)} - found
-...         found |= frontier
-...     return found
-...
->>> sorted(ancestors(f, "Computer programming"))
-['Areas of computer science', 'Computer engineering', 'Computing', 'Engineering disciplines', 'Information technology management', 'Product development', 'Software', 'Software development', 'Software engineering', 'Systems engineering', 'Technology development']
+>>> f.ancestors("Computer programming", depth=2)
+{'Software development': 1, 'Software engineering': 1, 'Areas of computer science': 2, 'Computer engineering': 2, 'Computing': 2, 'Engineering disciplines': 2, 'Information technology management': 2, 'Product development': 2, 'Software': 2, 'Systems engineering': 2, 'Technology development': 2}
+>>> len(f.descendants("Computer programming", depth=3))
+757
+>>> f.path("Debugging", "Computing")
+['Debugging', 'Computer programming', 'Software engineering', 'Computing']
 ```
 
-Subtracting `found` matters: Wikipedia's category graph is not a tree, and a
-category can turn up through more than one route (here `Software engineering`
-is both a parent of `Computer programming` and of `Software development`).
+Wikipedia's category graph is not a tree. A category can have several broader
+ones, so the same category turns up by more than one route (`Software
+engineering` is above both `Computer programming` and `Software development`),
+and cycles lead back to where a walk started. The walks are breadth-first, so
+each category comes once, at its shortest distance, and a cycle ends a walk
+rather than trapping it. Each level of a walk is one round-trip to Redis.
+
+- **Mind the depth on the way down.** The cycles connect nearly everything.
+  Without a limit, `descendants("Computer programming")` takes about 11
+  seconds to reach 1,125,814 categories, nearly nine in ten of English
+  Wikipedia's 1.3 million. Up is cheaper: about 10,000 categories, 48 levels
+  at most.
+- **`path(start, end)` only goes up**, from `start` to `end` along broader
+  links. It gives `None` when no such chain exists; swap the two for the way
+  down.
+- **Names** can be written the way Wikipedia writes them, as for `broader()`.
+
+`export()` writes the categories below one to a file, for another tool to
+read: a CSV edge list, or a GraphML file for networkx, Gephi or yEd. A
+`.graphml` name picks GraphML, anything else CSV:
+
+```python
+>>> f.export("Computer programming", "programming.graphml", depth=3)
+ExportResult(file='programming.graphml', format='graphml', categories=758, relations=968)
+>>> import networkx as nx
+>>> g = nx.read_graphml("programming.graphml")
+>>> g.number_of_nodes(), g.number_of_edges()
+(758, 968)
+```
+
+Every relation is a link from a narrower category to a broader one: a
+`narrower,broader` row in the CSV, and an edge between nodes in the GraphML,
+where each node's `label` is the category's name and its `distance` the number
+of levels from the start. `direction='broader'` exports what is above the
+category instead, and `format='csv'` or `'graphml'` overrides the name.
 
 #### Non-English categories
 
@@ -381,6 +422,60 @@ relations it loaded, and a new language reports the db it is given. Retries
 of the Databus metadata are `WARNING`s. `DEBUG` adds the details: checksums,
 and any relation skipped because a category is not in the language.
 
+#### From the command line
+
+Installing fastcat also installs a `fastcat` command, which
+`python -m fastcat` runs too:
+
+```
+$ fastcat load de        # downloads and loads German, with a progress bar
+$ fastcat broader "Berlin" --lang de
+Deutschland nach Bundesland
+Deutschland nach Gemeinde
+Europa nach Ort
+$ fastcat ancestors "Category:Computer_programming" --depth 2 --distances | head -3
+1	Software development
+1	Software engineering
+2	Areas of computer science
+$ fastcat path "Debugging" "Computing"
+Debugging
+Computer programming
+Software engineering
+Computing
+$ fastcat export "Computer programming" programming.csv --depth 3
+Wrote 968 relations between 758 categories to programming.csv, as csv
+$ fastcat status
+db  language  engine        keys     note
+0   en        wiki-archive  1838207
+1   de        wiki-archive  359822
+2   et        databus       41255
+15  et        wiki-archive  31680    not in fastcat's mapping
+```
+
+| Command | What it does |
+| --- | --- |
+| `load LANGUAGE` | Downloads a language and loads it into Redis, as `load()` does. `--engine databus` for the Databus. |
+| `broader NAME`, `narrower NAME` | The categories directly above or below one. |
+| `ancestors NAME`, `descendants NAME` | Every category above or below one, nearest first. `--depth` limits the levels, and `--distances` puts each one's distance before it. |
+| `path START END` | The shortest chain of broader categories from `START` up to `END`. |
+| `export NAME FILE` | Writes the categories below one (`--direction broader`: above it) to a CSV or GraphML file, or to stdout for `-`. |
+| `languages` | The supported languages, every code that selects each one, and their category prefixes. |
+| `status` | What each Redis db holds, and which language fastcat's mapping gives it. |
+
+- **Output** is one item per line on stdout, so it pipes into `grep`, `sort`
+  and the like. Messages and the progress bar go to stderr; `-q` keeps them to
+  warnings, and `-v` adds the details.
+- **Where to look:** `--lang` picks the language (English by default) and with
+  it the db fastcat's mapping gives that language. `--db` picks a db instead,
+  and the language loaded in it. `--host` and `--port` say where Redis is,
+  defaulting to `FASTCAT_REDIS_HOST` and `FASTCAT_REDIS_PORT`.
+- **Exit status** is 1 when there is nothing to show, with a message saying
+  why: a name that is not a category, no chain between two, a language that
+  is not loaded. A lookup never gives a language a db of its own. A mistake
+  in the command line is 2.
+
+`fastcat COMMAND --help` describes the rest.
+
 #### Where fastcat keeps its files
 
 Downloaded dumps (`skos-<engine>-<language>.nt.bz2`) and the language → Redis
@@ -509,8 +604,7 @@ which keeps them all in one. If your language is missing, an
 #### What's coming next?
 
 More languages, once they can share a Redis database
-([#39](https://github.com/oskar-j/fastcat/issues/39)). Exporting an n-level tree
-of categories to a CSV or GraphML file.
+([#39](https://github.com/oskar-j/fastcat/issues/39)).
 
 License
 -------
